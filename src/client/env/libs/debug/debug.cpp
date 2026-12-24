@@ -593,6 +593,7 @@ int debug_getprotos(lua_State* L)
     bool active = !lua_isnoneornil(L, 2) ? (lua_toboolean(L, 2) != 0) : false;
     Proto* p = nullptr;
     Closure* Func = nullptr;
+    int ownerIdx = 1; // absolute slot holding the owning function/proxy
 
     if (is_proto_proxy(L, 1))
     {
@@ -600,17 +601,17 @@ int debug_getprotos(lua_State* L)
     }
     else
     {
-        Func = header_get_function(L);
+        // Keep the resolved function on the stack: numeric-level calls resolve
+        // through a stack frame, and the closure must stay alive while child
+        // proxies pin it as their owner.
+        Func = header_get_function(L, false, false);
         if (Func && Func->isC)
             luaL_argerror(L, 1, ("Lua function expected"));
         p = Func ? (Proto*)Func->l.p : nullptr;
+        ownerIdx = lua_gettop(L);
     }
     if (!p)
         luaL_argerror(L, 1, ("invalid Lua function"));
-
-    int ownerIdx = 1; // absolute slot holding the owning function/proxy
-    if (!is_proto_proxy(L, 1) && lua_isnumber(L, 1))
-        ownerIdx = lua_gettop(L);
 
     lua_createtable(L, p->sizep, 0);
     if (!active)
@@ -1254,59 +1255,72 @@ int debug_getcallstack(lua_State* L)
     lua_State* target = L;
     if (lua_isthread(L, 1))
         target = lua_tothread(L, 1);
-    if (!target || target->global != L->global)
-    {
-        lua_newtable(L);
-        return 1;
-    }
     lua_newtable(L);
+    if (!target)
+        return 1;
+    const int resultIdx = lua_gettop(L);
+    const bool crossVm = target->global != L->global;
     int outIdx = 1;
     lua_Debug ar;
-    for (int level = (target == L ? 1 : 0); lua_checkstack(target, 2) && lua_getinfo(target, level, "fnls", &ar);
-         ++level)
+    for (int level = (target == L ? 1 : 0);; ++level)
     {
+        if (!crossVm && !lua_checkstack(target, 2))
+            break;
+        // A foreign thread cannot be pushed into this VM; inspect its frame
+        // metadata without moving function values across global_State.
+        if (!lua_getinfo(target, level, crossVm ? "nls" : "fnls", &ar))
+            break;
         if (!lua_checkstack(L, 4))
         {
-            lua_pop(target, 1);
+            if (!crossVm)
+                lua_pop(target, 1);
             break;
         }
-        // "f" pushes the function onto target's stack
-        if (target != L)
-            lua_xmove(target, L, 1);
-        if (!lua_isfunction(L, -1))
+        if (!crossVm)
         {
-            lua_pop(L, 1);
-            continue;
+            // "f" pushes the function onto target's stack
+            if (target != L)
+                lua_xmove(target, L, 1);
+            if (!lua_isfunction(L, -1))
+            {
+                lua_pop(L, 1);
+                continue;
+            }
         }
-        lua_newtable(L);
 
-        // func
-        lua_pushvalue(L, -2);
-        lua_setfield(L, -2, "func");
+        lua_newtable(L);
+        const int entryIdx = lua_gettop(L);
+
+        if (!crossVm)
+        {
+            // func
+            lua_pushvalue(L, -2);
+            lua_setfield(L, entryIdx, "func");
+        }
 
         // line
         lua_pushinteger(L, ar.currentline > 0 ? ar.currentline : ar.linedefined);
-        lua_setfield(L, -2, "line");
+        lua_setfield(L, entryIdx, "line");
         lua_pushinteger(L, ar.currentline);
-        lua_setfield(L, -2, "currentline");
+        lua_setfield(L, entryIdx, "currentline");
 
         // name
         if (ar.name)
         {
             lua_pushstring(L, ar.name);
-            lua_setfield(L, -2, "name");
+            lua_setfield(L, entryIdx, "name");
         }
 
         // source
         if (ar.source)
         {
             lua_pushstring(L, ar.source);
-            lua_setfield(L, -2, "source");
+            lua_setfield(L, entryIdx, "source");
         }
-        lua_rawseti(L, -3, outIdx++);
-        lua_pop(L, 1);
+        lua_rawseti(L, resultIdx, outIdx++);
 
-        // pop func
+        if (!crossVm)
+            lua_pop(L, 1); // pop func
     }
     return 1;
 }
